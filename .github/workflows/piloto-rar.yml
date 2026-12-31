@@ -1,0 +1,115 @@
+name: Teste de cinco temas
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/piloto-rar.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency: piloto-rar
+jobs:
+  validar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Conferir catálogo e instalar leitor RAR
+        run: |
+          test "$(git hash-object catalog/themes.json)" = "92e92fe3656043340fd0c90092dd1d60a149c9be"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq unrar
+      - name: Baixar e testar os cinco arquivos públicos
+        run: |
+          mkdir piloto
+          python3 -u - <<'PY'
+          import hashlib,json,os,subprocess,uuid
+          from pathlib import Path
+          from html.parser import HTMLParser
+          from urllib.parse import urlsplit,urljoin
+          import urllib.request as req
+          from urllib.error import HTTPError
+          class Page(HTMLParser):
+              link=None
+              def handle_starttag(self, tag, attrs):
+                  a=dict(attrs)
+                  if tag=='a' and a.get('id')=='downloadButton':
+                      self.link=a.get('href')
+          def check(u):
+              p=urlsplit(u)
+              if p.scheme!='https' or p.username or p.port or not ((p.hostname or '').endswith('.mediafire.com') or p.hostname=='mediafire.com'):
+                  raise SystemExit('Destino externo ou URL não segura. Teste interrompido.')
+          class Redirect(req.HTTPRedirectHandler):
+              def redirect_request(self,r,fp,code,msg,headers,url):
+                  check(url)
+                  return super().redirect_request(r,fp,code,msg,headers,url)
+          client=req.build_opener(Redirect())
+          def get(u):
+              check(u)
+              try:
+                  return client.open(u,timeout=45)
+              except HTTPError as e:
+                  raise SystemExit('MediaFire HTTP '+str(e.code)+' — interrompido sem novas tentativas.')
+          items=json.loads(Path('catalog/themes.json').read_text())[:5]
+          assert len(items)==5
+          for n,x in enumerate(items,1):
+              assert x['themeArchiveAuthorized'] is True and x['base'][0]['archiveFormat']=='rar'
+              url=x['base'][0]['directUrl']
+              print(n,x['name'])
+              with get(url) as page:
+                  parser=Page()
+                  parser.feed(page.read(2000000).decode('utf8','ignore'))
+                  if not parser.link or parser.link.startswith(('#','javascript:')):
+                      raise SystemExit('Sem link público direto no botão do MediaFire. Nenhum desafio será contornado.')
+                  link=urljoin(page.url,parser.link)
+              f=Path('piloto')/(str(uuid.UUID(x['id']))+'.rar')
+              h=hashlib.sha256()
+              with get(link) as response, f.open('xb') as out:
+                  while buf:=response.read(1024*1024):
+                      if out.tell()==0 and not buf.startswith((b'Rar!\x1a\x07\x00',b'Rar!\x1a\x07\x01\x00')):
+                          raise SystemExit('Resposta não é RAR.')
+                      if out.tell()+len(buf)>=2**31: raise SystemExit('Arquivo acima do limite.')
+                      h.update(buf)
+                      out.write(buf)
+              def rar(mode):
+                  return subprocess.check_output(['unrar',mode,'-p-','-idq',str(f)],stderr=subprocess.STDOUT,timeout=150)
+              files=rar('lb').splitlines()
+              count=sum(v.lower().endswith(b'.pkg') for v in files)
+              if not count: raise SystemExit('Nenhum PKG encontrado.')
+              rar('t')
+              print(f.name, f.stat().st_size, 'bytes, PKGs:', count, 'CRC OK')
+              with open('piloto/SHA256SUMS','a') as out: print(h.hexdigest(),f.name,sep='  ',file=out)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: piloto-verificado
+          path: piloto/
+          compression-level: 0
+          retention-days: 1
+  publicar:
+    needs: validar
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: piloto-verificado
+      - name: Publicar pré-release e conferir novamente os downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -eu
+          test "$(ls -1 *.rar | wc -l)" -eq 5
+          sha256sum -c SHA256SUMS
+          tag=temas-piloto-01
+          gh release create "$tag" --target "$GITHUB_SHA" --prerelease --latest=false --title "Themes & Avatars • Piloto 01" --notes "Teste de distribuição de cinco temas em RAR. O catálogo principal permanece inalterado." *.rar SHA256SUMS
+          mkdir revisao
+          for f in *.rar; do
+            curl -fsSL --proto '=https' --max-time 150 "https://github.com/$GH_REPO/releases/download/$tag/$f" -o "revisao/$f"
+          done
+          cd revisao
+          sha256sum -c ../SHA256SUMS
