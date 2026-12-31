@@ -1,0 +1,38 @@
+name: Importar catálogo e imagens
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/import-catalog.yml']
+permissions:
+  contents: write
+jobs:
+  import:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validar e publicar o catálogo inicial
+        run: |
+          set -eu
+          test ! -e catalog/themes.json
+          git fetch --no-tags --depth=1 https://github.com/deckps/Decks-Download.git eef4d1f5b4c47d4b42ba30f65aeaa0f836853cb4
+          git checkout FETCH_HEAD -- themes catalog/themes.json
+          python3 - <<'PY'
+          import json, pathlib, uuid
+          p=pathlib.Path('catalog/themes.json')
+          a=json.loads(p.read_text())
+          assert len(a)==len({x['id'] for x in a})==800
+          for x in a:
+              id=str(uuid.UUID(x['id']))
+              for k,folder,ext in [('cover','covers','webp'),('screenshots','previews','jpg')]:
+                  path=f'themes/{folder}/{id}.{ext}'
+                  assert pathlib.Path(path).stat().st_size>0
+                  u='https://raw.githubusercontent.com/deckps/Themes-Avatars/main/'+path
+                  x[k]=u if k=='cover' else [u]
+          p.write_text(json.dumps(a,ensure_ascii=False,indent=2)+'\n')
+          PY
+          git add catalog/themes.json
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -q -m "Importar 800 temas e 1.600 imagens do catálogo Decks"
+          git push origin HEAD:main
