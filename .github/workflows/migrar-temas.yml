@@ -1,0 +1,161 @@
+name: Migrar temas em lotes
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/migrar-temas.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: migracao-temas
+jobs:
+  migrar:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 345
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: main
+      - name: Preparar leitor de RAR
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq unrar
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+      - name: Validar, publicar e conferir os downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          python3 -u - <<'PY'
+          import hashlib,json,os,subprocess,uuid
+          from pathlib import Path
+          from html.parser import HTMLParser
+          from urllib.parse import urlsplit,urljoin
+          import urllib.request as req
+          from urllib.error import HTTPError
+          class Page(HTMLParser):
+              link=None
+              def handle_starttag(self, tag, attrs):
+                  a=dict(attrs)
+                  if tag=='a' and a.get('id')=='downloadButton':
+                      self.link=a.get('href')
+          def check(u):
+              p=urlsplit(u)
+              if p.scheme!='https' or p.username or p.port or not ((p.hostname or '').endswith('.mediafire.com') or p.hostname=='mediafire.com'):
+                  raise SystemExit('Destino externo ou URL não segura. Teste interrompido.')
+          class Redirect(req.HTTPRedirectHandler):
+              def redirect_request(self,r,fp,code,msg,headers,url):
+                  check(url)
+                  return super().redirect_request(r,fp,code,msg,headers,url)
+          client=req.build_opener(Redirect())
+          def get(u):
+              check(u)
+              try:
+                  return client.open(u,timeout=45)
+              except HTTPError as e:
+                  if e.code in (404,410): raise ValueError("Arquivo indisponível")
+                  raise SystemExit('MediaFire HTTP '+str(e.code)+' — interrompido sem novas tentativas.')
+          
+          import time,tempfile
+          def download(x,n,work):
+              url=x['base'][0]['directUrl']
+              print(n,x['name'])
+              with get(url) as page:
+                  parser=Page()
+                  parser.feed(page.read(2000000).decode('utf8','ignore'))
+                  if not parser.link or parser.link.startswith(('#','javascript:')):
+                      raise SystemExit('Sem link público direto no botão do MediaFire. Nenhum desafio será contornado.')
+                  link=urljoin(page.url,parser.link)
+              f=work/(str(uuid.UUID(x['id']))+'.rar')
+              h=hashlib.sha256()
+              with get(link) as response, f.open('xb') as out:
+                  while buf:=response.read(1024*1024):
+                      if out.tell()==0 and not buf.startswith((b'Rar!\x1a\x07\x00',b'Rar!\x1a\x07\x01\x00')):
+                          raise SystemExit('Resposta não é RAR.')
+                      if out.tell()+len(buf)>=2**31: raise ValueError('Excede 2 GiB')
+                      h.update(buf)
+                      out.write(buf)
+              def rar(mode):
+                  return subprocess.check_output(['unrar',mode,'-p-',str(f)],stderr=subprocess.STDOUT,timeout=150,env={'PATH':'/usr/bin:/bin'})
+              files=rar('lb').splitlines()
+              count=sum(v.lower().endswith(b'.pkg') for v in files)
+              print('Entradas:',len(files),'Extensões:', [Path(os.fsdecode(v)).suffix[:10] for v in files[:8]])
+              if not count: raise ValueError('Sem PKG')
+              rar('t')
+              print(f.name, f.stat().st_size, 'bytes, PKGs:', count, 'CRC OK')
+              return f,h.hexdigest()
+          repo='deckps/Themes-Avatars'
+          assert os.environ['GITHUB_REPOSITORY']==repo and os.environ['GITHUB_REF']=='refs/heads/main'
+          def run(*args):
+              return subprocess.check_output(args,text=True,timeout=360).strip()
+          def api(path):
+              return json.loads(run('gh','api','repos/'+repo+'/'+path))
+          def digest(path):
+              with path.open('rb') as stream:
+                  return hashlib.file_digest(stream,'sha256').hexdigest()
+          catalog=Path('catalog/themes.json')
+          items=json.loads(catalog.read_text())
+          assert len(items)==len(set(x['id'] for x in items))==800
+          prefix='https://github.com/'+repo+'/releases/download/'
+          def save(label):
+              catalog.write_text(json.dumps(items,ensure_ascii=False,indent=2)+'\n')
+              if subprocess.run(['git','diff','--quiet','--',str(catalog)]).returncode==0:return
+              run('git','add',str(catalog))
+              run('git','commit','-m','Atualizar links verificados: '+label)
+              run('git','push','origin','HEAD:main')
+              total=sum(x['base'][0]['directUrl'].startswith(prefix) for x in items)
+              print('Total no GitHub:',total,flush=True)
+              with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as log: print(f'- {label} — {total}/800 no GitHub',file=log)
+          def update(x,url):
+              x['base'][0].update(server='GitHub',directUrl=url)
+          def verify(url,sha):
+              with tempfile.TemporaryDirectory() as d:
+                  file=Path(d)/'copy'
+                  run('curl','--proto','=https','-fsSL','--retry','2','--max-time','200','-o',str(file),url)
+                  if digest(file)!=sha:raise RuntimeError('Cópia divergente')
+          pilot='temas-piloto-01'
+          assets={v['name']:v for v in api('releases/tags/'+pilot)['assets']}
+          for x in items[:5]:
+              name=x['id']+'.rar'
+              asset=assets[name]
+              url=prefix+pilot+'/'+name
+              assert asset['browser_download_url']==url
+              verify(url,asset['digest'].split(':')[1])
+              update(x,url)
+          save('piloto')
+          failed=[]
+          tags={r['tag_name'] for r in api('releases?per_page=100')}
+          last=0
+          for start in range(5,len(items),25):
+              tag='temas-lote-%02d'%((start-5)//25+1)
+              pending=[(n,x) for n,x in enumerate(items[start:start+25],start+1) if not x['base'][0]['directUrl'].startswith(prefix)]
+              if not pending:continue
+              existing={v['name']:v for v in api('releases/tags/'+tag)['assets']} if tag in tags else {}
+              try:
+                  for n,x in pending:
+                      assert x['themeArchiveAuthorized'] is True and x['base'][0]['archiveFormat']=='rar'
+                      with tempfile.TemporaryDirectory() as d:
+                          try:
+                              f,sha=download(x,n,Path(d))
+                          except (ValueError,subprocess.CalledProcessError,subprocess.TimeoutExpired,TimeoutError) as e:
+                              print('Pendente:',n,type(e).__name__)
+                              failed.append(n)
+                              continue
+                          if tag not in tags:
+                              run('gh','release','create',tag,'--latest=false','--title','Themes & Avatars • Lote '+tag[-2:],'--notes','Arquivos de temas em RAR. Consulte catalog/themes.json para localizar cada tema.')
+                              tags.add(tag)
+                          if f.name in existing:
+                              assert existing[f.name]['digest']=='sha256:'+sha
+                          else:
+                              time.sleep(max(0,last+9-time.monotonic()))
+                              run('gh','release','upload',tag,str(f))
+                              last=time.monotonic()
+                          url=prefix+tag+'/'+f.name
+                          verify(url,sha)
+                          update(x,url)
+                          print('Confirmado',n,url,flush=True)
+              finally:
+                  save(tag)
+          if failed:raise SystemExit('Pendentes: '+str(failed))
+          PY
