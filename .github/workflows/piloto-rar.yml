@@ -73,9 +73,10 @@ jobs:
                       h.update(buf)
                       out.write(buf)
               def rar(mode):
-                  return subprocess.check_output(['unrar',mode,'-p-','-idq',str(f)],stderr=subprocess.STDOUT,timeout=150)
+                  return subprocess.check_output(['unrar',mode,'-p-',str(f)],stderr=subprocess.STDOUT,timeout=150)
               files=rar('lb').splitlines()
               count=sum(v.lower().endswith(b'.pkg') for v in files)
+              print('Entradas:',len(files),'Extensões:', [Path(os.fsdecode(v)).suffix[:10] for v in files[:8]])
               if not count: raise SystemExit('Nenhum PKG encontrado.')
               rar('t')
               print(f.name, f.stat().st_size, 'bytes, PKGs:', count, 'CRC OK')
