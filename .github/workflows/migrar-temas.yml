@@ -109,14 +109,25 @@ jobs:
               with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as log: print(f'- {label} — {total}/800 no GitHub',file=log)
           def update(x,url):
               x['base'][0].update(server='GitHub',directUrl=url)
+          class ReleaseNotReady(Exception): pass
           def verify(url,sha):
               with tempfile.TemporaryDirectory() as d:
                   file=Path(d)/'copy'
-                  run('curl','--proto','=https','-fsSL','--retry','2','--max-time','200','-o',str(file),url)
-                  if digest(file)!=sha:raise RuntimeError('Cópia divergente')
+                  for delay in (0,5,15,30):
+                      if delay: time.sleep(delay)
+                      result=subprocess.run(['curl','--proto','=https','-fsSL','--max-time','200','-w','%{http_code}','-o',str(file),url],text=True,capture_output=True,timeout=220)
+                      if result.returncode==0:
+                          if digest(file)!=sha:raise RuntimeError('Cópia divergente')
+                          return
+                      if result.returncode==22 and result.stdout.strip()=='404':
+                          print('Release ainda indisponível (404):',url,flush=True)
+                          continue
+                      raise RuntimeError('Falha na verificação: '+result.stderr.strip())
+                  raise ReleaseNotReady('Release ainda indisponível após espera')
           pilot='temas-piloto-01'
           assets={v['name']:v for v in api('releases/tags/'+pilot)['assets']}
           for x in items[:5]:
+              if x['base'][0]['directUrl'].startswith(prefix):continue
               name=x['id']+'.rar'
               asset=assets[name]
               url=prefix+pilot+'/'+name
@@ -135,6 +146,21 @@ jobs:
               try:
                   for n,x in pending:
                       assert x['themeArchiveAuthorized'] is True and x['base'][0]['archiveFormat']=='rar'
+                      name=str(uuid.UUID(x['id']))+'.rar'
+                      url=prefix+tag+'/'+name
+                      if name in existing:
+                          asset=existing[name]
+                          assert asset['state']=='uploaded' and asset['browser_download_url']==url
+                          assert asset['digest'].startswith('sha256:')
+                          try:
+                              verify(url,asset['digest'].split(':',1)[1])
+                          except ReleaseNotReady:
+                              print('Pendente: release ainda indisponível',n,flush=True)
+                              failed.append(n)
+                              continue
+                          update(x,url)
+                          print('Confirmado sem novo upload',n,url,flush=True)
+                          continue
                       with tempfile.TemporaryDirectory() as d:
                           try:
                               f,sha=download(x,n,Path(d))
@@ -152,7 +178,12 @@ jobs:
                               run('gh','release','upload',tag,str(f))
                               last=time.monotonic()
                           url=prefix+tag+'/'+f.name
-                          verify(url,sha)
+                          try:
+                              verify(url,sha)
+                          except ReleaseNotReady:
+                              print('Pendente: release ainda indisponível',n,flush=True)
+                              failed.append(n)
+                              continue
                           update(x,url)
                           print('Confirmado',n,url,flush=True)
               finally:
